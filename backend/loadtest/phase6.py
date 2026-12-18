@@ -161,13 +161,13 @@ def seed_dataset(anchor):
     c.redis_reset()
 
 
-def build_agent(directory):
+def build_agent(directory, name='WorkerTimer'):
     target = directory / 'agent'
     target.mkdir(exist_ok=True)
-    c.command(['javac', '-d', str(target), str(HERE / 'agent/WorkerTimer.java')])
+    c.command(['javac', '-d', str(target), str(HERE / 'agent' / (name + '.java'))])
     manifest = target / 'manifest.mf'
-    manifest.write_text('Premain-Class: WorkerTimer\n\n')
-    jar = directory / 'worker-timer.jar'
+    manifest.write_text(f'Premain-Class: {name}\n\n')
+    jar = directory / ('worker-timer.jar' if name == 'WorkerTimer' else name + '.jar')
     c.command(['jar', 'cfm', str(jar), str(manifest), '-C', str(target), '.'])
     return jar
 
@@ -257,9 +257,9 @@ def snapshots(directory, expected):
     return plans, sizes
 
 
-def measure(kind, condition, repeat, env, jar, agent, anchor):
+def measure(kind, condition, repeat, env, jar, agent, anchor, *, directory=None, pool_size=None):
     label = f'{kind}-{condition[0]}-{condition[1]}-{repeat}' if kind == 'queue' else f'index-{condition}-{repeat}'
-    directory = RAW / label
+    directory = directory or RAW / label
     directory.mkdir(exist_ok=True)
     # Fresh schema per trial retains all Flyway/FK indices and avoids implicit FK
     # index replacement by a candidate contaminating the following baseline.
@@ -267,6 +267,9 @@ def measure(kind, condition, repeat, env, jar, agent, anchor):
     c.redis_reset()
     maximum, admit = condition if kind == 'queue' else (2000, 2000)
     flags = [f'--ticket.queue.max-concurrent={maximum}', f'--ticket.queue.admit-per-cycle={admit}']
+    if pool_size is not None:
+        flags += [f'--spring.datasource.hikari.maximum-pool-size={pool_size}',
+                  f'--spring.datasource.hikari.minimum-idle={pool_size}']
     if kind == 'index':
         flags += ['--ticket.queue.worker-delay-ms=100', '--ticket.queue.worker-initial-delay-ms=100',
                   '--ticket.queue.fast-poll-ms=100', '--ticket.queue.medium-poll-ms=100', '--ticket.queue.slow-poll-ms=100']
@@ -450,6 +453,9 @@ def report(kind, rows, environment, conditions, repeats, failure=None, focus=Non
 
 
 def main():
+    if sys.argv[1:2] == ['register-diag']:
+        import register_diag
+        return register_diag.main(sys.argv[2:])
     parser = argparse.ArgumentParser()
     parser.add_argument('kind', choices=['queue', 'index'])
     parser.add_argument('--repeats', type=int, default=3)

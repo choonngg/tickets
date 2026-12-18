@@ -10,6 +10,101 @@ import tempfile
 from unittest.mock import patch
 
 import phase6 as p
+import register_diag as diag
+import register_compare as compare
+
+
+def check_compare(directory):
+    order = list(compare.DEFAULT_ORDER)
+    assert list(compare.schedule(order, 3)) == [
+        (1, 'before'), (1, 'after'), (1, 'before-pool50'),
+        (2, 'after'), (2, 'before-pool50'), (2, 'before'),
+        (3, 'before-pool50'), (3, 'before'), (3, 'after')]
+    assert {k: compare.VARIANTS[k] for k in order} == {'before': ('before', 10), 'after': ('after', 10), 'before-pool50': ('before', 50)}
+    assert compare.VARIANTS['after1'] == ('after1', 10) and compare.VARIANTS['after2'] == ('after2', 10)
+    assert [(i, n) for i, n in compare.schedule(['before', 'after1', 'after2'], 3)][3:6] == [(2, 'after1'), (2, 'after2'), (2, 'before')]
+    common = []
+    for name, (jar, pool) in ((n, compare.VARIANTS[n]) for n in order):
+        with patch.object(p.c, 'sql'), patch.object(p.c, 'redis_reset'), patch.object(p.c, 'require_free_port'), \
+             patch.object(p.subprocess, 'Popen', side_effect=InterruptedError) as launch:
+            try:
+                p.measure('queue', compare.PAIR, 1, {}, jar, 'WorkerTimer', None,
+                          directory=directory / name, pool_size=pool)
+            except InterruptedError:
+                pass
+            args = list(launch.call_args.args[0])
+            assert args.pop(args.index('-jar') + 1) == jar
+            for prop in ('maximum-pool-size', 'minimum-idle'):
+                args.remove(f'--spring.datasource.hikari.{prop}={pool}')
+            common.append((args, launch.call_args.kwargs['env']))
+    assert common[0] == common[1] == common[2]
+    assert '--ticket.queue.max-concurrent=1000' in common[0][0] and '--ticket.queue.admit-per-cycle=100' in common[0][0]
+    path = directory / 'wave.json'
+    with path.open('w') as stream:
+        for second, duration, blocked in [(1, 1000, 0), (6, 1000, 1), (6, 500, 500)]:
+            for metric, value in [('duration', duration), ('blocked', blocked)]:
+                point = {'type': 'Point', 'metric': 'http_req_' + metric, 'data': {'tags': {'name': 'register'},
+                         'value': value, 'time': f'2026-01-01T00:00:0{second}Z'}}
+                print(json.dumps(point), file=stream)
+    assert compare.first_wave(path) == (2, 1000)
+    trial = [(1, name, {'register p95': value}, 2, True, {}) for name, value in zip(order, [100, 75, 110])]
+    raw = directory / 'raw'
+    raw.mkdir()
+    target = directory / 'compare.md'
+    with patch.object(compare, 'REPORT', target), patch.object(p, 'HERE', directory):
+        compare.report(raw, {}, {n: ('ref', 'sha', 10) for n in order}, order, 1, trial, target)
+    assert '평균 변화율 (%) | after | -25.00' in target.read_text()
+    assert '중앙값 변화율 (%) | before-pool50 | 10.00' in target.read_text()
+
+
+def check_register(directory):
+    work = directory / 'diagnosis'
+    work.mkdir()
+    agent = p.build_agent(work, 'RegisterTimer')
+    source = work / 'QueueService.java'
+    source.write_text("""package com.project.ticket.domain.queue.service;
+public class QueueService {
+    int users, concerts;
+    void requireUser(long user) { users++; }
+    long findById(long id) { concerts++; return id; }
+    static class Redis {
+        long status(long id, long user) { return 0; }
+        long register(long id, long user) { return 42; }
+    }
+    Redis redis = new Redis();
+    long status(long id, long user) { return redis.status(id, user); }
+    long register(long id, long user) {
+        requireUser(user);
+        if (findById(id) < 1) throw new IllegalArgumentException();
+        return redis.register(id, user);
+    }
+    public static void main(String[] args) {
+        var service = new QueueService();
+        System.out.println(service.register(1, 2) + " " + service.users + " " + service.concerts);
+    }
+}
+""")
+    p.c.command(['javac', '-d', str(work), str(source)])
+    for mode in (None, 'baseline', 'skip-db'):
+        flags = ['-Dloadtest.register=' + mode] if mode else []
+        output = p.c.captured(['java', *flags, '-javaagent:' + str(agent), '-cp', str(work),
+                               'com.project.ticket.domain.queue.service.QueueService']).splitlines()
+        assert output[-1] == ('42 0 0' if mode == 'skip-db' else '42 1 1'), output
+        assert len(output) == (2 if mode else 1)
+        if mode:
+            prefix, concert, user, *times = output[0].split()
+            assert (prefix, concert, user) == ('REGISTER_DIAG', '1', '2')
+            assert [int(x) >= 0 for x in times] == [mode == 'baseline', mode == 'baseline', True]
+    points = [{'metric': 'opening_epoch_ms', 'data': {'value': 1000}}]
+    for metric, value in [('duration', 100), ('waiting', 90)]:
+        points.append({'metric': 'http_req_' + metric, 'data': {'value': value, 'time': '1970-01-01T00:00:02Z',
+                       'tags': {'name': 'register', 'key': '1-0', 'status': '200', 'wave': '0'}}})
+    (work / 'points.json').write_text('\n'.join(json.dumps(dict(type='Point', **v)) for v in points))
+    (work / 'access_log.log').write_text('1500 60000 /api/queue/1 1-0\n')
+    (work / 'app.log').write_text('REGISTER_DIAG 1 1 100 200 300')
+    (work / 'kernel.json').write_text('[{},{}]')
+    rows, valid = diag.summarize(work, 'baseline')
+    assert not valid and any('| register waiting − server | 0 | 1 | 30.00 |' in r for r in rows)
 
 
 def main():
@@ -39,6 +134,8 @@ def main():
     assert not p.queue_pass(failed)
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
+        check_compare(directory)
+        check_register(directory)
         raw = directory / 'points.json'
         def point(user, status, seconds):
             return json.dumps({'type': 'Point', 'metric': 'api_responses', 'data': {
@@ -97,7 +194,7 @@ public class QueueAdmissionWorker {
         inputs = directory / 'input.json'
         inputs.write_text(json.dumps([{'id': 1, 'at': 'synthetic', 'entry': 'synthetic', 'arrivalMs': 0}]))
         env = {k: v for k, v in os.environ.items() if not k.startswith('K6_')}
-        for script, mode in [('queue/queue.js', 'queue'), ('index/index.js', 'reads'), ('index/index.js', 'purchase')]:
+        for script, mode in [('queue/register-diag.js', 'register-diag'), ('queue/queue.js', 'queue'), ('index/index.js', 'reads'), ('index/index.js', 'purchase')]:
             p.c.captured(['k6', 'inspect', '-e', 'INPUT=' + str(inputs), '-e', 'MODE=' + mode,
                           str(p.HERE / script)], env=env)
         (directory / 'results').mkdir()
@@ -143,7 +240,7 @@ public class QueueAdmissionWorker {
             except RuntimeError:
                 pass
         assert not (directory / 'failed-run/input.json').exists()
-        for wrapper in ['queue/run-queue-numbers.sh', 'index/run-index-comparison.sh']:
+        for wrapper in ['queue/run-register-diagnosis.sh', 'queue/run-queue-numbers.sh', 'index/run-index-comparison.sh']:
             p.c.command(['bash', '-n', str(p.HERE / wrapper)])
     print('Phase 6 offline checks passed: seed/parser/SLO/recommendation/agent/k6/shell/report')
 
