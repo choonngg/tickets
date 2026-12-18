@@ -25,7 +25,7 @@ class QueueServiceTest {
     private final Clock clock = mock(Clock.class);
     private final QueueService service = new QueueService(queue, concerts, users, tokens, clock);
 
-    @Test void injectedClockEnforcesInclusiveOpenExclusiveCloseAndCancelledConcert() {
+    @Test void cachedConcertEnforcesInclusiveOpenExclusiveClose() {
         var fan = TestUsers.fan("Fan");
         var concert = Concert.create(TestUsers.artist("Artist"), "Concert", "Venue",
                 open.plusSeconds(7200), open, open.plusSeconds(3600));
@@ -41,16 +41,38 @@ class QueueServiceTest {
         assertThat(registered.serverTime()).isEqualTo(open);
         when(clock.instant()).thenReturn(open.plusSeconds(3600));
         assertError(ErrorCode.CONCERT_NOT_ON_SALE);
-        when(clock.instant()).thenReturn(open);
-        ReflectionTestUtils.setField(concert, "cancelledAt", open.minusSeconds(1));
-        assertError(ErrorCode.CONCERT_NOT_ON_SALE);
-        verify(queue, times(1)).register(123, 1);
+        verify(concerts).findById(123L);
+        verifyNoInteractions(users);
+        verify(queue).register(123, 1);
     }
 
-    @Test void missingUserAndConcertFailBeforeTouchingRedis() {
-        when(users.findById(1L)).thenReturn(Optional.empty());
-        assertError(ErrorCode.USER_NOT_FOUND);
+    @Test void registerRejectsCancelledConcert() {
+        var concert = Concert.create(TestUsers.artist("Artist"), "Concert", "Venue",
+                open.plusSeconds(7200), open, open.plusSeconds(3600));
+        ReflectionTestUtils.setField(concert, "cancelledAt", open.minusSeconds(1));
         when(users.findById(1L)).thenReturn(Optional.of(TestUsers.fan("Fan")));
+        when(concerts.findById(123L)).thenReturn(Optional.of(concert));
+        when(clock.instant()).thenReturn(open);
+        assertError(ErrorCode.CONCERT_NOT_ON_SALE);
+        verifyNoInteractions(queue);
+    }
+
+    @Test void missingConcertCanRegisterAfterCreation() {
+        var concert = Concert.create(TestUsers.artist("Artist"), "Concert", "Venue",
+                open.plusSeconds(7200), open, open.plusSeconds(3600));
+        when(users.findById(1L)).thenReturn(Optional.of(TestUsers.fan("Fan")));
+        when(concerts.findById(123L)).thenReturn(Optional.empty());
+        assertError(ErrorCode.CONCERT_NOT_FOUND);
+        assertError(ErrorCode.CONCERT_NOT_FOUND);
+        when(concerts.findById(123L)).thenReturn(Optional.of(concert));
+        when(clock.instant()).thenReturn(open);
+        when(queue.register(123, 1)).thenReturn(new QueueRedisRepository.Status(State.WAITING, 1, 0,
+                open.plusSeconds(9), 3000, 3000, 0));
+        assertThat(service.register(123, 1).status()).isEqualTo(State.WAITING);
+        verify(concerts, times(3)).findById(123L);
+    }
+
+    @Test void missingConcertFailsBeforeTouchingRedis() {
         when(concerts.findById(123L)).thenReturn(Optional.empty());
         assertError(ErrorCode.CONCERT_NOT_FOUND);
         verifyNoInteractions(queue, tokens);
@@ -70,12 +92,26 @@ class QueueServiceTest {
         verifyNoInteractions(users, concerts, tokens);
     }
 
-    @Test void cancellationStillRejectsDeletedUserBeforeTouchingRedis() {
+    @Test void registerDoesNotCheckUserAndAcceptsDeletedUser() {
+        var concert = Concert.create(TestUsers.artist("Artist"), "Concert", "Venue",
+                open.plusSeconds(7200), open, open.plusSeconds(3600));
+        when(concerts.findById(123L)).thenReturn(Optional.of(concert));
+        when(clock.instant()).thenReturn(open);
+        when(queue.register(123, 1)).thenReturn(new QueueRedisRepository.Status(State.WAITING, 1, 0,
+                open.plusSeconds(9), 3000, 3000, 0));
+        assertThat(service.register(123, 1).status()).isEqualTo(State.WAITING);
+        verify(queue).register(123, 1);
+        verifyNoInteractions(users);
+    }
+
+    @Test void enterAndCancelRejectDeletedUserBeforeTouchingRedis() {
         var fan = TestUsers.fan("Deleted fan");
         fan.delete(open);
         when(users.findById(1L)).thenReturn(Optional.of(fan));
-        assertThatThrownBy(() -> service.cancel(123, 1)).isInstanceOfSatisfying(BusinessException.class,
-                error -> assertThat(error.errorCode()).isEqualTo(ErrorCode.USER_NOT_FOUND));
+        for (Runnable call : new Runnable[]{() -> service.enter(123, 1), () -> service.cancel(123, 1)}) {
+            assertThatThrownBy(call::run).isInstanceOfSatisfying(BusinessException.class,
+                    error -> assertThat(error.errorCode()).isEqualTo(ErrorCode.USER_NOT_FOUND));
+        }
         verifyNoInteractions(queue, concerts, tokens);
     }
 

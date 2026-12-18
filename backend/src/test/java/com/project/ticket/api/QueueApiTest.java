@@ -71,13 +71,17 @@ class QueueApiTest {
                     .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("CONCERT_NOT_ON_SALE"));
         }
         fan.delete(now);
-        for (var request : java.util.List.of(post("/api/queue/{id}", concert.getId()),
-                post("/api/queue/{id}/enter", concert.getId()),
+        // 2026-12-16: 등록은 탈퇴 확인을 하지 않는다(입장·취소·구매에서 거절).
+        when(queue.register(concert.getId(), fan.getId())).thenReturn(result(State.WAITING, 1, 2, 2700, 0));
+        mvc.perform(post("/api/queue/{id}", concert.getId()).header("Authorization", bearer))
+                .andExpect(status().isOk());
+        verify(queue).register(concert.getId(), fan.getId());
+        for (var request : java.util.List.of(post("/api/queue/{id}/enter", concert.getId()),
                 delete("/api/queue/{id}", concert.getId()))) {
             mvc.perform(request.header("Authorization", bearer)).andExpect(status().isNotFound())
                     .andExpect(jsonPath("$.code").value("USER_NOT_FOUND"));
         }
-        verifyNoInteractions(queue);
+        verifyNoMoreInteractions(queue);
         when(queue.status(concert.getId(), fan.getId())).thenReturn(result(State.EXPIRED, 0, 0, 0, 0));
         mvc.perform(get("/api/queue/{id}/status", concert.getId()).header("Authorization", bearer))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("EXPIRED"))

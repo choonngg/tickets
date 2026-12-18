@@ -73,17 +73,27 @@ public class Concert {
         return concert;
     }
 
+    public SaleSchedule saleSchedule() {
+        return new SaleSchedule(ticketOpenDate, ticketCloseDate, cancelledAt);
+    }
+
     public ConcertStatus statusAt(Instant now) {
-        if (cancelledAt != null) {
-            return ConcertStatus.CANCELLED;
+        return saleSchedule().statusAt(now);
+    }
+
+    public record SaleSchedule(Instant ticketOpenDate, Instant ticketCloseDate, Instant cancelledAt) {
+        public ConcertStatus statusAt(Instant now) {
+            if (cancelledAt != null) {
+                return ConcertStatus.CANCELLED;
+            }
+            if (now.isBefore(ticketOpenDate)) {
+                return ConcertStatus.BEFORE_OPEN;
+            }
+            if (!now.isBefore(ticketCloseDate)) {
+                return ConcertStatus.CLOSED;
+            }
+            return ConcertStatus.ON_SALE;
         }
-        if (now.isBefore(ticketOpenDate)) {
-            return ConcertStatus.BEFORE_OPEN;
-        }
-        if (!now.isBefore(ticketCloseDate)) {
-            return ConcertStatus.CLOSED;
-        }
-        return ConcertStatus.ON_SALE;
     }
 
     public boolean isOnSale(Instant now) {
